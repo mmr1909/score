@@ -18,6 +18,8 @@ import hashlib
 import random
 from typing import Any
 
+import requests
+
 from github import (
     Auth,
     Github,
@@ -35,19 +37,63 @@ from sphinx.util.docutils import SphinxDirective
 # req-traceability: GD__automatic_document_header_generation
 APPROVER_TEAMS = ["automotive-score-committers"]
 
+GET_REVIEWER_QUERY = """
+query ($org: String!, $repo: String!, $hash: String!){
+    repository(owner: $org, name: $repo) {
+        object(expression: $hash){
+            ... on Commit {
+                associatedPullRequests(first:1){
+                	nodes {
+                        author {
+                            login
+                        }
+                        url
+                        approver: reviews(first:100, states: APPROVED){
+                            nodes {
+                                state
+                                author {
+                                    login
+                                }
+                            }
+                        }
+                        reviewer: reviews(first:100, states: [COMMENTED, CHANGES_REQUESTED, DISMISSED]){
+                            nodes {
+                                state
+                                author {
+                                    login
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"""
 
-# def setup(app: Sphinx) -> dict[str, str | bool]:
-#     """Register the header service with the Sphinx application.
+GET_GROUP_USERS_QUERY = """
+query($org: String!, $group: String!) {
+    organization(login: $org) {
+        team(slug: $group) {
+            members(first: 100) {
+                nodes {
+                    login
+                }
+            }
+        }
+    }
+}
+"""
 
-#     :param app: The Sphinx application instance.
-#     """
-#     app.connect("env-before-read-docs", register)
-#     return {
-#         "version": "0.1",
-#         "parallel_read_safe": True,
-#         "parallel_write_safe": True,
-#     }
 
+def query_graphql(url, query, headers, variables):
+    response = requests.post(url, json={'query': query, 'variables': variables}, headers=headers)
+    if response.status_code == 200:
+        return response.json()
+    else:
+        print(f"Query failed to run by returning code of {response.status_code}. {response.text}")
+        return None
 
 def register(app: Sphinx, env: BuildEnvironment, _: str) -> None:
     """Register the HeaderService with the Sphinx application environment.
@@ -72,7 +118,6 @@ def generate_hash() -> str:
 
 
 class HeaderService(BaseService):
-    options: dict[str, str, str | int | float | bool] = {}
 
     def __init__(
         self,
@@ -106,12 +151,8 @@ class HeaderService(BaseService):
             "template": "header",
             "id": f"review__header__{generate_hash()}",
         }
-
-        review_data: dict[str, str | list[str]] = (
-            _extract_github_data()
-            if directive.env.config.header_service_use_github_data
-            else _extract_merge_commit_data(directive.env.docname)
-        )
+        file_info = directive.get_source_info()
+        review_data: dict[str, str | list[str]] = _extract_github_data(*file_info)
         need_data.update(review_data)
         return [need_data]
 
@@ -128,50 +169,31 @@ class HeaderService(BaseService):
         return debug_data
 
 
-def _extract_merge_commit_data(location: str) -> dict[str, str | list[str]]:
+def _extract_latest_merge_commit_hash(file_path: str, workdir: str) -> str:
     """Extract data from the merge commit log.
 
     :param location: The location of the merge commit.
     :return: A dictionary containing the extracted data.
     """
-    default_data: dict[str, str | list[str]] = {
-        "author": "N/A",
-        "approver": "N/A",
-        "reviewer": "N/A",
-        "hash": "N/A",
-    }
-
-    git_cmd = f'git log --pretty="format:%H%n%an, %ae%n%b" --max-count=1 --merges --first-parent -p "{location}'
-
-    result = subprocess.run([git_cmd], shell=True, capture_output=True)
-
-    if result.returncode:
-        print(f"Error during git call {git_cmd}\n{result.stderr.decode()}")
-        return default_data
-
-    out = result.stdout.decode()
-    lines = out.split("\n")
-
-    hash = lines[0]
-    author = lines[1]
-
-    data: defaultdict[str, list] = defaultdict(list)
-
-    pattern = r"(Approved|Reviewed): \{(.*)} \( \{(.*)\} \) on \{(.*)\}"
-
-    for m in re.finditer(pattern, out, re.MULTILINE):
-        data[m.group(1)].append(", ".join(m.group(2, 3)))
-
-    commit_data = {
-        "author": author,
-        "approver": data.get("Approved", "N/A"),
-        "reviewer": data.get("Reviewed", "N/A"),
-        "hash": hash,
-    }
-    return commit_data
+    commit_hash = ""
+    try:
+        result = subprocess.run(
+            ['git', 'log', '-n', '1', '--pretty=format:%H', '--', file_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=workdir
+        )
+        if result.returncode == 0:
+            commit_hash = result.stdout.strip()
+        else:
+            print(f"Error during git call: {result.stderr}")
+    except Exception as e:
+        print(f"Exception during git call: {e}")
+    return commit_hash
 
 
-def _extract_github_data() -> dict[str, str | list[str]]:
+def _extract_github_data(filepath: str, lineno: int) -> dict[str, str | list[str]]:
     """Retrieve data from GitHub and returns it as a dictionary.
 
     :return: A dictionary containing the GitHub data.
@@ -182,6 +204,10 @@ def _extract_github_data() -> dict[str, str | list[str]]:
         "reviewers": "N/A",
         "hash": "N/A",
     }
+
+    if not (commit_hash := _extract_latest_merge_commit_hash(filepath, os.getcwd())):
+        return empty_data
+
     try:
         github: Github | None = None
         auth = Auth.Token(_extract_github_token())
